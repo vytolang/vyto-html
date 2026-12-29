@@ -1,0 +1,11 @@
+// Built with --freestanding, not run. Every Lexbor wrapper compiles to
+// nothing under VT_NO_LIBC and html_shim.c's stub arm stands in, so a
+// freestanding program that imports vyto-html still links: it simply has no
+// parser (html_available() is false and every parse is refused).
+import { html_parse_fragment, html_available } from "vyto-html/html";
+
+fn main() {
+    if (!html_available()) { print("no HTML parser in this build"); }
+    let d = html_parse_fragment("<p>x</p>");
+    if (!d.ok()) { print(d.error); }
+}

@@ -1,0 +1,213 @@
+// vyto-html's API, checked by value: one PASS/FAIL line per check.
+//
+//   vytoc run tests/api_probe.vt --modpath ~/vytoapps
+
+import { html_parse, html_parse_fragment, html_options, html_available, HtmlNode, HtmlDocument,
+         NODE_ELEMENT, NODE_TEXT, NODE_COMMENT, NODE_DOCUMENT, NODE_DOCTYPE, NODE_FRAGMENT,
+         NS_HTML, NS_SVG, NS_MATHML, NS_NONE, NS_XLINK } from "vyto-html/html";
+import { exit } from "vyto/os";
+import { monoMs } from "vyto/util/time";
+
+class T {
+    fails: int;
+    fn init() { this.fails = 0; }
+    fn ck(name: string, ok: bool) {
+        if (ok) { print("PASS " + name); } else { print("FAIL " + name); this.fails += 1; }
+    }
+    fn eq(name: string, got: string, want: string) {
+        if (got == want) { print("PASS " + name); return; }
+        print("FAIL " + name + "\n  want: " + want + "\n  got:  " + got);
+        this.fails += 1;
+    }
+}
+
+fn frag(s: string): HtmlNode {
+    let r = html_parse_fragment(s).root();
+    if (r == null) { panic("fragment refused: " + s); }
+    return r;
+}
+
+fn child(n: HtmlNode, i: int): HtmlNode {
+    let c = n.first_child();
+    let k = 0;
+    while (c != null) {
+        let x = c;
+        if (k == i) { return x; }
+        k += 1;
+        c = x.next();
+    }
+    panic("no child " + i);
+}
+
+fn main() {
+    let t = new T();
+    t.ck("available", html_available());
+
+    // ---- parse and serialise
+    let r = frag("<p>Hi <b>there</p>");
+    t.eq("fragment_recovers", r.inner_html(), "<p>Hi <b>there</b></p>");
+    t.ck("fragment_root_is_html", r.is_html("html"));
+    let d = html_parse("<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\"><title>a&amp;b</title>x");
+    let dr = d.root();
+    t.ck("document_ok", d.ok() && d.error == "");
+    if (dr != null) {
+        t.ck("document_root_kind", dr.kind() == NODE_DOCUMENT);
+        let dt = child(dr, 0);
+        t.ck("doctype_kind", dt.kind() == NODE_DOCTYPE);
+        t.eq("doctype_name", dt.tag(), "html");
+        t.eq("doctype_public", dt.public_id(), "-//W3C//DTD HTML 4.01//EN");
+        t.eq("doctype_system", dt.system_id(), "http://www.w3.org/TR/html4/strict.dtd");
+        t.eq("document_html", d.html(), "<!DOCTYPE html><html><head><title>a&amp;b</title></head><body>x</body></html>");
+        t.eq("text_content_decodes", child(dr, 1).text_content(), "a&bx");
+    }
+
+    // ---- names and namespaces
+    let s = frag("<svg viewBox='0 0 1 1' xlink:href=a><foreignObject><p>x</p></foreignObject></svg><math><mi>y</mi></math>");
+    let svg = child(s, 0);
+    t.ck("svg_ns", svg.ns() == NS_SVG);
+    t.eq("svg_attr_case", svg.attr_name(0), "viewBox");
+    t.eq("xlink_name", svg.attr_name(1), "xlink:href");
+    t.eq("xlink_local", svg.attr_local(1), "href");
+    t.ck("xlink_ns", svg.attr_ns(1) == NS_XLINK);
+    t.ck("plain_attr_no_ns", svg.attr_ns(0) == NS_NONE);
+    let fo = child(svg, 0);
+    t.eq("foreign_tag_case", fo.tag(), "foreignObject");
+    t.ck("html_inside_foreign", child(fo, 0).ns() == NS_HTML && child(fo, 0).is_html("p"));
+    t.ck("mathml_ns", child(s, 1).ns() == NS_MATHML);
+    t.ck("attr_out_of_range", svg.attr_name(9) == "" && svg.attr_ns(9) == -1);
+    t.ck("text_ns_none", child(child(fo, 0), 0).ns() == NS_NONE);
+
+    // ---- attributes
+    let a = child(frag("<a HREF=\"/x\" title=t href=dup>z</a>"), 0);
+    t.ck("duplicate_dropped", a.attr_count() == 2);
+    let hv = a.attr("href");
+    t.ck("attr_first_wins", hv != null && hv == "/x");
+    t.ck("attr_case_insensitive", a.has_attr("HREF"));
+    t.ck("attr_missing_null", a.attr("nope") == null);
+    t.ck("set_attr", a.set_attr("rel", "nofollow"));
+    t.ck("set_attr_replaces", a.set_attr("title", "u"));
+    t.eq("set_attr_serialised", a.outer_html(), "<a href=\"/x\" title=\"u\" rel=\"nofollow\">z</a>");
+    t.ck("set_attr_refuses_quote", !a.set_attr("x\"y", "v"));
+    t.ck("set_attr_refuses_space", !a.set_attr("x y", "v"));
+    t.ck("set_attr_refuses_gt", !a.set_attr("x>", "v"));
+    t.ck("set_attr_refuses_empty", !a.set_attr("", "v"));
+    t.ck("set_attr_refuses_digit_first", !a.set_attr("1x", "v"));
+    t.ck("set_attr_value_escaped", a.set_attr("data-x", "\"><script>"));
+    t.ck("value_cannot_break_out", a.outer_html().index_of("<script>") < 0);
+    t.ck("remove_attr", a.remove_attr("title") && !a.has_attr("title"));
+    t.ck("remove_attr_missing", !a.remove_attr("title"));
+    let before = a.attr_count();
+    t.ck("remove_attr_at", a.remove_attr_at(0) && a.attr_count() == before - 1 && !a.has_attr("href"));
+    t.ck("remove_attr_at_range", !a.remove_attr_at(99));
+    let txt = child(a, 0);
+    t.ck("set_attr_on_text_refused", !txt.set_attr("x", "y"));
+
+    // A name the parser accepts but set_attr would not: removal by index still works.
+    let odd = child(frag("<b x\"y=1 on'z=2>q</b>"), 0);
+    t.ck("odd_names_parsed", odd.attr_count() == 2);
+    t.ck("odd_name_removed_by_index", odd.remove_attr_at(0) && odd.remove_attr_at(0) && odd.attr_count() == 0);
+    t.eq("odd_names_gone", odd.outer_html(), "<b>q</b>");
+
+    // Sequential reads after an edit see the new list (the cursor resets).
+    let c = child(frag("<i a=1 b=2 c=3></i>"), 0);
+    let n0 = c.attr_name(0);
+    let n1 = c.attr_name(1);
+    t.ck("cursor_sequential", n0 == "a" && n1 == "b");
+    t.ck("cursor_after_remove", c.remove_attr("a") && c.attr_name(0) == "b" && c.attr_name(1) == "c" && c.attr_name(2) == "");
+
+    // ---- edits
+    let e = frag("<div><p>one</p><span>two <b>three</b></span>four</div>");
+    let div = child(e, 0);
+    let sp = child(div, 1);
+    t.ck("unwrap", sp.unwrap());
+    t.eq("unwrap_keeps_children", e.inner_html(), "<div><p>one</p>two <b>three</b>four</div>");
+    t.ck("unwrapped_is_detached", sp.parent() == null);
+    t.ck("unwrap_twice_refused", !sp.unwrap());
+    let p = child(div, 0);
+    t.ck("remove", p.remove());
+    t.eq("remove_drops_subtree", e.inner_html(), "<div>two <b>three</b>four</div>");
+    t.ck("removed_handle_still_reads", p.tag() == "p" && p.inner_html() == "one" && p.parent() == null);
+    t.ck("remove_twice_refused", !p.remove());
+    t.ck("root_not_removable", !e.remove() && !e.unwrap());
+    t.ck("text_not_unwrappable", !child(div, 0).unwrap());
+    let cm = child(frag("<!--hello-->x"), 0);
+    t.ck("comment", cm.kind() == NODE_COMMENT && cm.text() == "hello");
+
+    // ---- template
+    let tp = child(frag("<template><b>in</b></template>"), 0);
+    t.ck("template_children_in_content", tp.first_child() == null);
+    let tc = tp.template_content();
+    t.ck("template_content", tc != null && tc.kind() == NODE_FRAGMENT);
+    if (tc != null) { t.ck("template_content_child", child(tc, 0).is_html("b")); }
+    t.eq("template_inner", tp.inner_html(), "<b>in</b>");
+    t.ck("no_content_elsewhere", div.template_content() == null);
+
+    // ---- contexts and the scripting flag
+    t.eq("table_context", html_parse_fragment("<tr><td>x", "tbody").html(), "<tr><td>x</td></tr>");
+    t.eq("textarea_context", html_parse_fragment("<b>x</b>", "textarea").html(), "&lt;b&gt;x&lt;/b&gt;");
+    t.eq("svg_context", html_parse_fragment("<path/>", "svg", html_options().context_ns(NS_SVG)).html(), "<path></path>");
+    let bad = html_parse_fragment("x", "no-such-element");
+    t.ck("unknown_context_refused", !bad.ok() && bad.root() == null && bad.error.index_of("context") >= 0);
+    t.ck("context_ns_none_refused", !html_parse_fragment("x", "div", html_options().context_ns(NS_NONE)).ok());
+    let ns_on = html_parse_fragment("<noscript><p>a</p></noscript>");
+    let ns_off = html_parse_fragment("<noscript><p>a</p></noscript>", "body", html_options().scripting(false));
+    let r_on = ns_on.root();
+    let r_off = ns_off.root();
+    if (r_on != null && r_off != null) {
+        t.ck("scripting_on_rawtext", child(child(r_on, 0), 0).kind() == NODE_TEXT);
+        t.ck("scripting_off_markup", child(child(r_off, 0), 0).is_html("p"));
+    }
+
+    // ---- limits
+    let big = "x".repeat(4194305);
+    let tb = html_parse_fragment(big);
+    t.ck("max_bytes_default", !tb.ok() && tb.error.index_of("max_bytes") >= 0);
+    t.ck("max_bytes_raised", html_parse_fragment(big, "body", html_options().max_bytes(5000000)).ok());
+    t.ck("max_bytes_document", !html_parse(big).ok());
+    let deep = "<div>".repeat(600);
+    let dd = html_parse_fragment(deep);
+    t.ck("max_depth_default", !dd.ok() && dd.error.index_of("deeper") >= 0 && dd.root() == null);
+    t.ck("max_depth_raised", html_parse_fragment(deep, "body", html_options().max_depth(700)).ok());
+    t.ck("depth_measured", html_parse_fragment("<b><i>x</i></b>").depth() == 3);
+    t.ck("max_depth_exact_ok", html_parse_fragment("<b>".repeat(512)).ok());
+    t.ck("max_depth_exact_plus_one", !html_parse_fragment("<b>".repeat(513)).ok());
+    t.ck("max_depth_exact_document", html_parse("<b>".repeat(510)).ok() && !html_parse("<b>".repeat(511)).ok());
+    // Opened and closed within one piece: the stack is shallow again when it
+    // is checked, so only the measured tree can refuse it.
+    let closed = "<i>".repeat(600) + "</i>".repeat(600);
+    t.ck("depth_closed_in_piece", !html_parse_fragment(closed).ok());
+    let tclosed = "<template>".repeat(40) + "</template>".repeat(40);
+    t.ck("template_depth_closed", !html_parse_fragment(tclosed, "body", html_options().max_depth(30)).ok()
+         && html_parse_fragment(tclosed, "body", html_options().max_depth(41)).ok());
+    // A piece never splits a keyword (Lexbor mis-tokenises one that is split).
+    let cd = "<svg><foreignObject><p><![CDATA[x]]><!DOCTYPE a SYSTEM 'b'>tail";
+    t.ck("pieces_never_split_keywords", html_parse_fragment(cd, "body", html_options().chunk_bytes(7)).html()
+         == html_parse_fragment(cd).html());
+    let tdeep = "<template>".repeat(40);
+    t.ck("template_depth_counts", !html_parse_fragment(tdeep, "body", html_options().max_depth(30)).ok());
+    t.ck("template_depth_ok", html_parse_fragment(tdeep, "body", html_options().max_depth(100)).ok());
+    // Deep nesting and long sibling chains do not overflow anything.
+    let wide = html_parse_fragment("<b>x</b>".repeat(200000));
+    t.ck("wide_ok", wide.ok() && wide.html().len == 8 * 200000);
+    // 800,000 nested elements, the most 4 MiB holds: refused in time linear
+    // in the input, because the parse stops once past max_depth.
+    let t0 = monoMs();
+    let dz = html_parse_fragment("<div>".repeat(838860));
+    let took = (monoMs() - t0) as int;
+    t.ck("deep_refused_fast", !dz.ok() && dz.error.index_of("deeper") >= 0 && took < 2000);
+    // Just under the cap, at the far end of the input: still parsed.
+    let edge = html_parse_fragment("x".repeat(100000) + "<div>".repeat(500));
+    t.ck("deep_edge_ok", edge.ok() && edge.depth() == 500);
+    t.ck("one_byte_chunks_same", html_parse_fragment("<p>Hi <b>th\xc3\xa9re</p><!--c-->", "body", html_options().chunk_bytes(1)).html()
+         == html_parse_fragment("<p>Hi <b>th\xc3\xa9re</p><!--c-->").html());
+
+    // ---- bytes
+    let z = html_parse_fragment("a\0b<p title=\"x\0y\">c</p>");
+    t.ck("nul_does_not_truncate", z.html().index_of("c</p>") > 0);
+    let u = frag("<p title=\"é\">ü€</p>");
+    t.eq("utf8_round_trip", u.inner_html(), "<p title=\"é\">ü€</p>");
+    t.eq("empty_input", html_parse_fragment("").html(), "");
+
+    if (t.fails > 0) { print(`api_probe: {t.fails} failed`); exit(1); }
+    print("api_probe: all passed");
+}

@@ -1,0 +1,281 @@
+// The HTML tree-construction conformance run: every case in
+// tests/html5lib/dat/*.dat is parsed by vyto-html, the tree printed in the
+// tests' "| <tag>" format, and the result compared with #document.
+//
+//   vytoc run tests/html5lib_run.vt --modpath ~/vytoapps -- DATDIR KNOWNFILE [-v] [--chunk N]
+//
+// --chunk N feeds the parser pieces of at least N bytes, each ending before a
+// '<' (default 4096). The trees must not depend on N: the suite also runs
+// with 1, which cuts before every '<', and with 7, which caught Lexbor
+// mis-tokenising a keyword split mid-way before pieces were aligned.
+//
+// A case is "file.dat#N mode", N counting from 0 within the file and mode
+// script-on or script-off. An unmarked case runs in both modes; #script-on
+// and #script-off cases in theirs. KNOWNFILE lists, one per line, the cases
+// that fail on the pinned Lexbor: each is a known divergence, named. The run
+// fails when any other case fails, and also when a known one passes, so the
+// list can only ever be exact.
+//
+// This tests the walk as much as the parser: namespaces, attribute names and
+// order, template contents and doctype identifiers all come through html.vt.
+
+import { html_parse, html_parse_fragment, html_options, HtmlNode,
+         NODE_ELEMENT, NODE_TEXT, NODE_COMMENT, NODE_DOCTYPE, NODE_CDATA,
+         NODE_PROCESSING_INSTRUCTION,
+         NS_HTML, NS_SVG, NS_MATHML, NS_XLINK, NS_XML, NS_XMLNS } from "vyto-html/html";
+import { StringBuilder } from "vyto/util/text";
+import { exit } from "vyto/os";
+
+class Item {
+    n: HtmlNode;
+    depth: int;
+    content_line: bool;
+    fn init(n: HtmlNode, depth: int, content_line: bool) {
+        this.n = n;
+        this.depth = depth;
+        this.content_line = content_line;
+    }
+}
+
+fn attr_display(n: HtmlNode, i: int): string {
+    let ns = n.attr_ns(i);
+    if (ns == NS_XLINK) { return "xlink " + n.attr_local(i); }
+    if (ns == NS_XML) { return "xml " + n.attr_local(i); }
+    if (ns == NS_XMLNS) { return "xmlns " + n.attr_local(i); }
+    return n.attr_name(i);
+}
+
+fn line(out: StringBuilder, depth: int, text: string) {
+    out.append("| ");
+    out.append("  ".repeat(depth));
+    out.append(text);
+    out.append("\n");
+}
+
+fn print_node(out: StringBuilder, n: HtmlNode, depth: int) {
+    let k = n.kind();
+    if (k == NODE_ELEMENT) {
+        let ns = n.ns();
+        let name = n.tag();
+        if (ns == NS_SVG) { name = "svg " + name; }
+        if (ns == NS_MATHML) { name = "math " + name; }
+        line(out, depth, "<" + name + ">");
+        let shown: string[] = [];
+        let i = 0;
+        let count = n.attr_count();
+        while (i < count) {
+            shown.push(attr_display(n, i) + "=\"" + n.attr_value(i) + "\"");
+            i += 1;
+        }
+        shown.sort((a, b) => a.compare(b));
+        for (let s in shown) { line(out, depth + 1, s); }
+        return;
+    }
+    if (k == NODE_TEXT || k == NODE_CDATA) { line(out, depth, "\"" + n.text() + "\""); return; }
+    if (k == NODE_COMMENT) { line(out, depth, "<!-- " + n.text() + " -->"); return; }
+    if (k == NODE_PROCESSING_INSTRUCTION) { line(out, depth, "<?" + n.tag() + " " + n.text() + ">"); return; }
+    if (k == NODE_DOCTYPE) {
+        let p = n.public_id();
+        let s = n.system_id();
+        if (p == "" && s == "") { line(out, depth, "<!DOCTYPE " + n.tag() + ">"); return; }
+        line(out, depth, "<!DOCTYPE " + n.tag() + " \"" + p + "\" \"" + s + "\">");
+        return;
+    }
+    line(out, depth, "<?unknown node kind " + k + ">");
+}
+
+// Push n's children, last first, so they pop in order.
+fn push_children(st: Item[], parent: HtmlNode, depth: int) {
+    let kids: HtmlNode[] = [];
+    let c = parent.first_child();
+    while (c != null) {
+        let k = c;
+        kids.push(k);
+        c = k.next();
+    }
+    let i = kids.len - 1;
+    while (i >= 0) {
+        st.push(new Item(kids[i], depth, false));
+        i -= 1;
+    }
+}
+
+// The tree under root, iteratively: the input decides the depth.
+fn dump(root: HtmlNode): string {
+    let out = new StringBuilder(4096);
+    let st: Item[] = [];
+    push_children(st, root, 0);
+    while (st.len > 0) {
+        let it = st.pop();
+        if (it.content_line) {
+            line(out, it.depth, "content");
+            let tc = it.n.template_content();
+            if (tc != null) { push_children(st, tc, it.depth + 1); }
+            continue;
+        }
+        print_node(out, it.n, it.depth);
+        if (it.n.kind() == NODE_ELEMENT) {
+            // Children go on first, so the content line pops before them.
+            push_children(st, it.n, it.depth + 1);
+            if (it.n.template_content() != null) {
+                st.push(new Item(it.n, it.depth + 1, true));
+            }
+        }
+    }
+    return out.toString();
+}
+
+class Case {
+    name: string;
+    data: string;
+    expected: string;
+    fragment: string;      // "" for a document
+    modes: string[];
+    fn init() { this.name = ""; this.data = ""; this.expected = ""; this.fragment = ""; this.modes = []; }
+}
+
+// The text of a section: from after "#name\n" to the next line starting '#'
+// that names a known section, or to the end of the chunk.
+fn section(chunk: string, name: string): string? {
+    let head = "#" + name + "\n";
+    let at = -1;
+    if (chunk.starts_with(head)) { at = 0; }
+    else {
+        let j = chunk.index_of("\n" + head);
+        if (j >= 0) { at = j + 1; }
+    }
+    if (at < 0) { return null; }
+    let start = at + head.len;
+    let rest = chunk.slice(start, chunk.len);
+    let best = rest.len;
+    // #document runs to the end of the case, or to a #description after it.
+    let ends = ["#errors\n", "#new-errors\n", "#document-fragment\n", "#script-off\n",
+                "#script-on\n", "#document\n", "#description\n"];
+    if (name == "document") { ends = ["#description\n"]; }
+    for (let next in ends) {
+        let k = rest.index_of("\n" + next);
+        if (k >= 0 && k < best) { best = k; }
+        if (rest.starts_with(next) && 0 < best) { best = 0; }
+    }
+    return rest.slice(0, best);
+}
+
+fn cases_of(file: string, text: string): Case[] {
+    let out: Case[] = [];
+    let chunks = ("\n" + text).split("\n#data\n");
+    let idx = 0;
+    let i = 1;                       // chunks[0] is what precedes the first #data
+    while (i < chunks.len) {
+        let chunk = "#data\n" + chunks[i];
+        i += 1;
+        let c = new Case();
+        c.name = file + "#" + idx;
+        idx += 1;
+        let d = section(chunk, "data");
+        let doc = section(chunk, "document");
+        if (d == null || doc == null) { continue; }
+        c.data = d;
+        let e: string = doc;
+        while (e.ends_with("\n")) { e = e.slice(0, e.len - 1); }
+        c.expected = e + "\n";
+        let f = section(chunk, "document-fragment");
+        if (f != null) { c.fragment = f.trim(); }
+        let on = chunk.index_of("\n#script-on\n") >= 0;
+        let off = chunk.index_of("\n#script-off\n") >= 0;
+        if (on) { c.modes.push("script-on"); }
+        if (off) { c.modes.push("script-off"); }
+        if (!on && !off) { c.modes.push("script-off"); c.modes.push("script-on"); }
+        out.push(c);
+    }
+    return out;
+}
+
+fn run_case(c: Case, mode: string, chunk: int): string {
+    let o = html_options().scripting(mode == "script-on").max_bytes(1 << 30).chunk_bytes(chunk);
+    if (c.fragment != "") {
+        let ctx = c.fragment;
+        let ns = NS_HTML;
+        if (ctx.starts_with("svg ")) { ns = NS_SVG; ctx = ctx.slice(4, ctx.len); }
+        if (ctx.starts_with("math ")) { ns = NS_MATHML; ctx = ctx.slice(5, ctx.len); }
+        let d = html_parse_fragment(c.data, ctx, o.context_ns(ns));
+        let r = d.root();
+        if (r == null) { return "(refused: " + d.error + ")\n"; }
+        return dump(r);
+    }
+    let d = html_parse(c.data, o);
+    let r = d.root();
+    if (r == null) { return "(refused: " + d.error + ")\n"; }
+    return dump(r);
+}
+
+fn main() {
+    let a = args();
+    if (a.len < 2) { print("usage: html5lib_run DATDIR KNOWNFILE [-v]"); exit(2); }
+    let dir = a[0];
+    let verbose = false;
+    let chunk = 4096;
+    let ai = 2;
+    while (ai < a.len) {
+        if (a[ai] == "-v") { verbose = true; }
+        if (a[ai] == "--chunk" && ai + 1 < a.len) { chunk = a[ai + 1].to_int_or(4096); ai += 1; }
+        ai += 1;
+    }
+    let known = new Map<string, bool>();
+    let kt = file_read(a[1]);
+    if (kt != null) {
+        for (let l in kt.lines()) {
+            let s = l.trim();
+            if (s != "" && !s.starts_with("//")) { known.set(s, true); }
+        }
+    }
+    let names = dir_list(dir);
+    if (names == null) { print("FAIL html5lib: cannot list " + dir); exit(1); }
+    let total = 0;
+    let skipped_files = 0;
+    let passed = 0;
+    let known_failed = 0;
+    let unexpected: string[] = [];
+    let fixed: string[] = [];
+    let seen = new Map<string, bool>();
+    for (let f in names) {
+        if (!f.ends_with(".dat")) { continue; }
+        // scripted_*.dat check what running a <script> does to the tree
+        // (document.write, setAttribute mid-parse). There is no script engine
+        // here, so they cannot apply; they are counted, not run.
+        if (f.starts_with("scripted_")) { skipped_files += 1; continue; }
+        let text = file_read(dir + "/" + f);
+        if (text == null) { print("FAIL html5lib: cannot read " + f); exit(1); }
+        for (let c in cases_of(f, text)) {
+            for (let m in c.modes) {
+                let id = c.name + " " + m;
+                seen.set(id, true);
+                total += 1;
+                let got = run_case(c, m, chunk);
+                let ok = got == c.expected;
+                if (ok) { passed += 1; }
+                if (ok && known.has(id)) { fixed.push(id); }
+                if (!ok && known.has(id)) { known_failed += 1; }
+                if (!ok && !known.has(id)) {
+                    unexpected.push(id);
+                    if (verbose) {
+                        print("---- " + id);
+                        print("#data\n" + c.data);
+                        print("#expected\n" + c.expected + "#got\n" + got);
+                    }
+                }
+            }
+        }
+    }
+    let stale: string[] = [];
+    for (let k in known.keys()) { if (!seen.has(k)) { stale.push(k); } }
+    print(`html5lib (chunk {chunk}): {passed}/{total} pass, {known_failed} known divergences, {skipped_files} scripted files skipped`);
+    for (let u in unexpected) { print("unexpected failure: " + u); }
+    for (let x in fixed) { print("now passes (remove from the known list): " + x); }
+    for (let s in stale) { print("known entry names no case: " + s); }
+    if (unexpected.len == 0 && fixed.len == 0 && stale.len == 0 && total > 3000) {
+        print("PASS html5lib_tree_construction");
+    } else {
+        print("FAIL html5lib_tree_construction");
+        exit(1);
+    }
+}

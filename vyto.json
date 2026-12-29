@@ -1,0 +1,6 @@
+{
+  "name": "vyto-html",
+  "description": "An HTML5 parser: parse, walk, edit and serialise as a browser does (vendored Lexbor).",
+  "license": "MIT AND Apache-2.0",
+  "requires": { "vyto": ">=0.1" }
+}

@@ -1,0 +1,358 @@
+// vyto-html/html — an HTML5 parser: parse, walk, edit and serialise, as a
+// browser does.
+//
+//     import { html_parse_fragment, NODE_ELEMENT } from "vyto-html/html";
+//
+//     let d = html_parse_fragment("<p>Hi <b>there</p>");
+//     let root = d.root();
+//     if (root != null) {
+//         let n = root.first_child();
+//         while (n != null) {
+//             if (n.kind() == NODE_ELEMENT) { print(n.tag()); }
+//             n = n.next();
+//         }
+//         print(root.inner_html());     // <p>Hi <b>there</b></p>
+//     }
+//
+// The parser is Lexbor (Apache-2.0, vendored under native/src/lexbor/, pinned
+// in native/lexbor.version), which implements the WHATWG tree-construction
+// algorithm: the tree is the one a browser builds from the same bytes, error
+// recovery and all. That is the property to rely on; a regex or a tag
+// stripper cannot give it.
+//
+// SHAPE
+//   html_parse(src)                    a whole document: #document, doctype, <html>
+//   html_parse_fragment(src, context)  innerHTML of a `context` element ("body")
+//   HtmlDocument  owns the tree. ok() / error, root(), depth().
+//   HtmlNode      a handle into it: kind, tag, ns, text, children, attributes,
+//                 set_attr / remove_attr / remove / unwrap, inner_html / outer_html.
+//
+// LIFETIME. A node keeps its document alive (a strong reference; the document
+// never points back, so no cycle). remove() and unwrap() detach and never
+// free, so a handle to a removed node stays valid: it reads as a node with no
+// parent until the document goes. Attributes are reached by index and never
+// handed out as objects, because removing one does free it.
+//
+// LIMITS. Input over max_bytes (4 MiB by default) is refused unparsed, and a
+// tree deeper than max_depth (512, the depth at which Chromium's parser stops
+// nesting) is refused. Both are errors on the document, not panics. The depth
+// limit also bounds the time: the tree-construction algorithm walks the stack
+// of open elements on every start tag, so unbounded nesting is quadratic
+// (40,000 nested <div>s took 17 s), and the parse stops as soon as the stack
+// passes max_depth. Nothing here recurses on the input's shape.
+//
+// TEXT. Input is taken as UTF-8 and is not checked: invalid bytes pass
+// through to text and attribute values unchanged. A caller that will hand the
+// output to a browser should check utf8_valid (vyto/util/text) first.
+//
+// SCRIPTING. The parse runs with the scripting flag on by default, as a page
+// that will render the result does: <noscript> content is then raw text. Pass
+// html_options().scripting(false) to parse as DOMParser does.
+//
+// Built 2026-12-29.
+
+#link "m" if "linux"
+#link "m" if "android"
+
+extern "C" {
+    fn vh_parse(s: cstring, n: i64, scripting: i64, max_depth: i64, chunk: i64): rawptr;
+    fn vh_parse_fragment(ctx: cstring, ctx_len: i64, ctx_ns: i64, s: cstring, n: i64,
+                         scripting: i64, max_depth: i64, chunk: i64): rawptr;
+    fn vh_free(h: rawptr);
+    fn vh_status(h: rawptr): i64;
+    fn vh_depth(h: rawptr): i64;
+    fn vh_root(h: rawptr): rawptr;
+    fn vh_available(): i64;
+    fn vh_first_child(n: rawptr): rawptr;
+    fn vh_last_child(n: rawptr): rawptr;
+    fn vh_next(n: rawptr): rawptr;
+    fn vh_prev(n: rawptr): rawptr;
+    fn vh_parent(n: rawptr): rawptr;
+    fn vh_template_content(n: rawptr): rawptr;
+    fn vh_kind(n: rawptr): i64;
+    fn vh_ns(n: rawptr): i64;
+    fn vh_name(h: rawptr, n: rawptr): i64;
+    fn vh_data(h: rawptr, n: rawptr): i64;
+    fn vh_doctype_id(h: rawptr, n: rawptr, which: i64): i64;
+    fn vh_text_content(h: rawptr, n: rawptr): i64;
+    fn vh_attr_count(h: rawptr, n: rawptr): i64;
+    fn vh_attr_ns(h: rawptr, n: rawptr, i: i64): i64;
+    fn vh_attr_name(h: rawptr, n: rawptr, i: i64): i64;
+    fn vh_attr_local(h: rawptr, n: rawptr, i: i64): i64;
+    fn vh_attr_value(h: rawptr, n: rawptr, i: i64): i64;
+    fn vh_get_attr(h: rawptr, n: rawptr, name: cstring, len: i64): i64;
+    fn vh_set_attr(h: rawptr, n: rawptr, name: cstring, nlen: i64, value: cstring, vlen: i64): i64;
+    fn vh_remove_attr(h: rawptr, n: rawptr, name: cstring, len: i64): i64;
+    fn vh_remove_attr_at(h: rawptr, n: rawptr, i: i64): i64;
+    fn vh_remove(h: rawptr, n: rawptr): i64;
+    fn vh_unwrap(h: rawptr, n: rawptr): i64;
+    fn vh_serialize(h: rawptr, n: rawptr, outer: i64): i64;
+    fn vh_take(h: rawptr, dst: rawptr, cap: i64): i64;
+}
+
+// Node kinds: the DOM's nodeType numbers.
+export const NODE_ELEMENT: int = 1;
+export const NODE_TEXT: int = 3;
+export const NODE_CDATA: int = 4;
+export const NODE_PROCESSING_INSTRUCTION: int = 7;
+export const NODE_COMMENT: int = 8;
+export const NODE_DOCUMENT: int = 9;
+export const NODE_DOCTYPE: int = 10;
+export const NODE_FRAGMENT: int = 11;
+
+// Namespaces. An element is in HTML, SVG or MathML; an attribute is in none,
+// except the parser's adjusted foreign ones (xlink:href, xml:lang, xmlns...).
+// These restate VH_NS_* in native/src/html_shim.c, which owns the numbering.
+export const NS_NONE: int = 0;
+export const NS_HTML: int = 1;
+export const NS_SVG: int = 2;
+export const NS_MATHML: int = 3;
+export const NS_XLINK: int = 4;
+export const NS_XML: int = 5;
+export const NS_XMLNS: int = 6;
+export const NS_OTHER: int = 7;
+
+// Defaults for HtmlOptions. A default argument must be a literal, so
+// HtmlOptions.init spells these out too: keep the two in step.
+export const HTML_MAX_BYTES: int = 4194304;   // 4 MiB
+export const HTML_MAX_DEPTH: int = 512;
+
+export class HtmlOptions {
+    scripting_on: bool;
+    max_bytes_n: int;
+    max_depth_n: int;
+    context_ns_n: int;
+    chunk_n: int;
+
+    fn init() {
+        this.scripting_on = true;
+        this.max_bytes_n = 4194304;
+        this.max_depth_n = 512;
+        this.context_ns_n = 1;
+        this.chunk_n = 4096;
+    }
+
+    // The scripting flag (on by default). Off parses <noscript> content as
+    // markup, as DOMParser and a page with scripting disabled do.
+    builder fn scripting(on: bool) { this.scripting_on = on; return this; }
+    // Refuse input longer than n bytes, unparsed.
+    builder fn max_bytes(n: int) { this.max_bytes_n = n; return this; }
+    // Refuse a tree deeper than n (a template's content counts one level
+    // below the template).
+    builder fn max_depth(n: int) { this.max_depth_n = n; return this; }
+    // The namespace of html_parse_fragment's context element: NS_HTML,
+    // NS_SVG or NS_MATHML.
+    builder fn context_ns(ns: int) { this.context_ns_n = ns; return this; }
+    // The parser takes input in pieces of at least n bytes (4096), each
+    // ending just before a '<', and checks max_depth between them: that is
+    // what keeps a deeply nested input from costing quadratic time. The tree
+    // does not depend on n; the tests parse with 1, a piece per tag.
+    builder fn chunk_bytes(n: int) { this.chunk_n = n; return this; }
+}
+
+export fn html_options(): HtmlOptions { return new HtmlOptions(); }
+
+export class HtmlDocument {
+    h: rawptr;
+    // Why the parse was refused, "" when it was not. root() is then null.
+    error: string;
+
+    fn init(h: rawptr, error: string) {
+        this.h = h;
+        this.error = error;
+    }
+
+    fn ok(): bool { return this.error == "" && this.h != null; }
+
+    // For html_parse, the #document node; for html_parse_fragment, the
+    // <html> element that holds the fragment's nodes (the way the fragment
+    // algorithm builds it), so root().inner_html() is the fragment.
+    fn root(): HtmlNode? {
+        if (!this.ok()) { return null; }
+        let p = vh_root(this.h);
+        if (p == null) { return null; }
+        return new HtmlNode(this, p);
+    }
+
+    // The deepest node's depth below root(), measured at parse time.
+    fn depth(): int { return vh_depth(this.h) as int; }
+
+    // The whole tree, serialised the way the HTML spec says: root()'s
+    // children for a fragment, the document's for a document.
+    fn html(): string {
+        let r = this.root();
+        if (r == null) { return ""; }
+        return r.inner_html();
+    }
+
+    deinit {
+        if (this.h != null) {
+            vh_free(this.h);
+            this.h = null;
+        }
+    }
+}
+
+fn status_text(s: int): string {
+    if (s == 0) { return ""; }
+    if (s == 2) { return "the tree is deeper than max_depth"; }
+    if (s == 3) { return "the context is not a known element"; }
+    if (s == 4) { return "vyto-html has no parser in a freestanding build"; }
+    return "the parser could not allocate";
+}
+
+fn made(h: rawptr): HtmlDocument {
+    if (h == null) { return new HtmlDocument(null, status_text(1)); }
+    let s = vh_status(h) as int;
+    return new HtmlDocument(h, status_text(s));
+}
+
+fn options_or_default(o: HtmlOptions?): HtmlOptions {
+    if (o == null) { return new HtmlOptions(); }
+    return o;
+}
+
+// Parse a whole document.
+export fn html_parse(src: string, o: HtmlOptions? = null): HtmlDocument {
+    let opt = options_or_default(o);
+    if (src.len > opt.max_bytes_n) {
+        return new HtmlDocument(null, "the input is larger than max_bytes");
+    }
+    let sc = 0;
+    if (opt.scripting_on) { sc = 1; }
+    return made(vh_parse(src.cstr(), src.len as i64, sc as i64, opt.max_depth_n as i64,
+                         opt.chunk_n as i64));
+}
+
+// Parse src as the innerHTML of a `context` element would be: the rules
+// differ by context (in a <table>, text is foster-parented out; in a
+// <textarea> everything is text). An unknown context name is refused.
+export fn html_parse_fragment(src: string, context: string = "body",
+                              o: HtmlOptions? = null): HtmlDocument {
+    let opt = options_or_default(o);
+    if (src.len > opt.max_bytes_n) {
+        return new HtmlDocument(null, "the input is larger than max_bytes");
+    }
+    let sc = 0;
+    if (opt.scripting_on) { sc = 1; }
+    return made(vh_parse_fragment(context.cstr(), context.len as i64, opt.context_ns_n as i64,
+                                  src.cstr(), src.len as i64, sc as i64,
+                                  opt.max_depth_n as i64, opt.chunk_n as i64));
+}
+
+// False only in a --freestanding build, where every parse is refused.
+export fn html_available(): bool { return vh_available() != (0 as i64); }
+
+// Copy the shim's scratch slot out. n is what the getter returned: its
+// length, or -1 for "none".
+fn take(h: rawptr, n: i64): string {
+    let k = n as int;
+    if (k <= 0) { return ""; }
+    let b = bytes(k);
+    let got = vh_take(h, b as rawptr, k as i64) as int;
+    return strbytes(b, got);
+}
+
+export class HtmlNode {
+    doc: HtmlDocument;
+    p: rawptr;
+
+    fn init(doc: HtmlDocument, p: rawptr) {
+        this.doc = doc;
+        this.p = p;
+    }
+
+    fn wrap(q: rawptr): HtmlNode? {
+        if (q == null) { return null; }
+        return new HtmlNode(this.doc, q);
+    }
+
+    // NODE_ELEMENT, NODE_TEXT, NODE_COMMENT, ...
+    fn kind(): int { return vh_kind(this.p) as int; }
+    fn is_element(): bool { return this.kind() == NODE_ELEMENT; }
+    fn is_text(): bool { return this.kind() == NODE_TEXT; }
+
+    // True for this node and o being the same node.
+    fn same(o: HtmlNode): bool { return this.p == o.p; }
+
+    // An element's name as the DOM has it: "p", "foreignObject". A doctype's
+    // name. "" for anything else.
+    fn tag(): string { return take(this.doc.h, vh_name(this.doc.h, this.p)); }
+    // An element's namespace (NS_HTML, NS_SVG, NS_MATHML); NS_NONE otherwise.
+    fn ns(): int { return vh_ns(this.p) as int; }
+    // An HTML-namespace element named `name` (lowercase).
+    fn is_html(name: string): bool {
+        return this.kind() == NODE_ELEMENT && this.ns() == NS_HTML && this.tag() == name;
+    }
+
+    // The data of a text, comment or CDATA node; "" for anything else.
+    fn text(): string { return take(this.doc.h, vh_data(this.doc.h, this.p)); }
+    // Every text node below this one, in order (the DOM's textContent).
+    // A template's content is not included.
+    fn text_content(): string { return take(this.doc.h, vh_text_content(this.doc.h, this.p)); }
+
+    // A doctype's public and system identifiers.
+    fn public_id(): string { return take(this.doc.h, vh_doctype_id(this.doc.h, this.p, 1 as i64)); }
+    fn system_id(): string { return take(this.doc.h, vh_doctype_id(this.doc.h, this.p, 2 as i64)); }
+
+    fn first_child(): HtmlNode? { return this.wrap(vh_first_child(this.p)); }
+    fn last_child(): HtmlNode? { return this.wrap(vh_last_child(this.p)); }
+    fn next(): HtmlNode? { return this.wrap(vh_next(this.p)); }
+    fn prev(): HtmlNode? { return this.wrap(vh_prev(this.p)); }
+    fn parent(): HtmlNode? { return this.wrap(vh_parent(this.p)); }
+    // A <template>'s content (a NODE_FRAGMENT): the parser puts a template's
+    // children there, not under the element. Null for any other node.
+    fn template_content(): HtmlNode? { return this.wrap(vh_template_content(this.p)); }
+
+    // Attributes, in source order; a duplicate in the source was already
+    // dropped by the parser, as a browser drops it.
+    fn attr_count(): int { return vh_attr_count(this.doc.h, this.p) as int; }
+    // The qualified name, as serialised: "href", "viewBox", "xlink:href".
+    fn attr_name(i: int): string { return take(this.doc.h, vh_attr_name(this.doc.h, this.p, i as i64)); }
+    // The local name: "href" for xlink:href.
+    fn attr_local(i: int): string { return take(this.doc.h, vh_attr_local(this.doc.h, this.p, i as i64)); }
+    fn attr_value(i: int): string { return take(this.doc.h, vh_attr_value(this.doc.h, this.p, i as i64)); }
+    // NS_NONE, or NS_XLINK / NS_XML / NS_XMLNS for adjusted foreign attributes.
+    fn attr_ns(i: int): int { return vh_attr_ns(this.doc.h, this.p, i as i64) as int; }
+
+    fn has_attr(name: string): bool {
+        return vh_get_attr(this.doc.h, this.p, name.cstr(), name.len as i64) >= (0 as i64);
+    }
+    // The value of the attribute with this qualified name, null when there
+    // is none. On an HTML element the name is matched lowercased.
+    fn attr(name: string): string? {
+        let n = vh_get_attr(this.doc.h, this.p, name.cstr(), name.len as i64);
+        if (n < (0 as i64)) { return null; }
+        return take(this.doc.h, n);
+    }
+
+    // Set (or replace) an attribute. False when this is not an element, or
+    // the name is not plain: an ASCII letter or '_', then letters, digits,
+    // '_', '-', '.', ':'. A looser name could change the markup around it
+    // when serialised.
+    fn set_attr(name: string, value: string): bool {
+        return vh_set_attr(this.doc.h, this.p, name.cstr(), name.len as i64,
+                           value.cstr(), value.len as i64) == (1 as i64);
+    }
+    // False when there was no such attribute.
+    fn remove_attr(name: string): bool {
+        return vh_remove_attr(this.doc.h, this.p, name.cstr(), name.len as i64) == (1 as i64);
+    }
+    // Remove the i-th attribute. The ones after it move down one.
+    fn remove_attr_at(i: int): bool {
+        return vh_remove_attr_at(this.doc.h, this.p, i as i64) == (1 as i64);
+    }
+
+    // Detach this node and its subtree. False for the root or a node that is
+    // already detached.
+    fn remove(): bool { return vh_remove(this.doc.h, this.p) == (1 as i64); }
+    // Put this element's children where it is, then detach it. A
+    // <template>'s content goes with it.
+    fn unwrap(): bool { return vh_unwrap(this.doc.h, this.p) == (1 as i64); }
+
+    // The children, serialised by the HTML spec's algorithm. For a
+    // <template>, its content.
+    fn inner_html(): string { return take(this.doc.h, vh_serialize(this.doc.h, this.p, 0 as i64)); }
+    // This node and its subtree.
+    fn outer_html(): string { return take(this.doc.h, vh_serialize(this.doc.h, this.p, 1 as i64)); }
+}

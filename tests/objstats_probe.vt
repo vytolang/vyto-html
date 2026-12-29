@@ -1,0 +1,44 @@
+// No handle outlives its use: parse and drop 10,000 documents, walk and edit
+// each, and the live count of every vyto-html type returns to zero. Lexbor's
+// own memory is the C side's; the ASan run in tests/run.sh covers that.
+//
+//   vytoc run tests/objstats_probe.vt --modpath ~/vytoapps    (a debug build)
+
+import { html_parse_fragment, html_parse, html_options } from "vyto-html/html";
+import { obj_live, obj_stats_enabled } from "vyto/dev/objstats";
+import { exit } from "vyto/os";
+
+fn churn(i: int) {
+    let d = html_parse_fragment(`<p id={i}>a<b>b<i>c</i></b><!--x--><template><u>t</u></template></p>`);
+    let r = d.root();
+    if (r == null) { return; }
+    let p = r.first_child();
+    if (p == null) { return; }
+    let _ = p.set_attr("data-n", "" + i);
+    let b = p.first_child();
+    if (b != null) {
+        let n = b.next();
+        if (n != null) { let _u = n.unwrap(); }
+    }
+    let tc = p.last_child();
+    if (tc != null) { let _r = tc.remove(); let _h = tc.inner_html(); }
+    let _s = d.html();
+    let big = html_parse("<!doctype html><title>t</title>" + "<div>x</div>".repeat(20));
+    let _t = big.html();
+}
+
+fn main() {
+    if (!obj_stats_enabled()) { print("FAIL objstats_probe (build without object counts)"); exit(1); }
+    let i = 0;
+    while (i < 10000) { churn(i); i += 1; }
+    let docs = obj_live("HtmlDocument");
+    let nodes = obj_live("HtmlNode");
+    let opts = obj_live("HtmlOptions");
+    if (docs == 0 && nodes == 0 && opts == 0) { print("PASS objstats_html_handles_freed"); }
+    else { print(`FAIL objstats_html_handles_freed (docs {docs} nodes {nodes} options {opts})`); exit(1); }
+    // A node handle keeps its document: drop the document's name, keep the node.
+    let keep = html_parse_fragment("<p>kept</p>").root();
+    if (keep != null && obj_live("HtmlDocument") == 1 && keep.inner_html() == "<p>kept</p>") {
+        print("PASS objstats_node_keeps_document");
+    } else { print("FAIL objstats_node_keeps_document"); exit(1); }
+}
